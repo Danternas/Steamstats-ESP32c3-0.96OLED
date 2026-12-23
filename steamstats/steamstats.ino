@@ -1,1108 +1,1095 @@
 /*
- * ============================================================================
- *  STEAM PROFILE MONITOR — ESP32 + 0.96" I2C OLED (SSD1306)
- * ============================================================================
+ * Steam Profile Monitor - ESP32-C3 + 0.96" I2C OLED (SSD1306, 128x64)
  *
- *  Description:
- *  ------------
- *    A compact firmware that polls the Steam Web API for a user's profile
- *    statistics and cycles through 3 customizable display pages on a
- *    128×64 SSD1306 OLED. Configuration (Steam ID, API key, layout) is
- *    persisted to LittleFS and can be updated via a captive-portal web UI.
+ * Polls the Steam Web API and rotates through three configurable pages of
+ * profile statistics. Everything is configured from a web page served by the
+ * device; settings are stored in LittleFS.
  *
- *  Features:
- *  ----------
- *    • WiFiManager auto-connect / captive-portal fallback
- *    • NTP time sync for accurate account-age calculation
- *    • LittleFS-persisted settings (survives reboot)
- *    • On-device web UI at the ESP's local IP
- *    • 3-page rotating display with configurable stat slots
- *    • Incremental achievement fetching (batched over time to avoid
- *      memory / timeout issues on large libraries)
- *    • 15-minute main-data cache, 1-second achievement batch cadence
+ * Wiring (generic ESP32-C3 board): SDA = GPIO8, SCL = GPIO9. Other pins can be
+ * chosen on the settings page. OLED I2C address: 0x3C.
  *
- *  Hardware:
- *  ----------
- *    ESP32 (any variant with WiFi)
- *    0.96" I2C OLED — SSD1306 driver (128×64)
- *    I2C pins: SDA=GPIO21, SCL=GPIO22 (Arduino default)
- *    OLED I2C address: 0x3C
+ * Libraries: Adafruit SSD1306, Adafruit GFX, WiFiManager (tzapu),
+ * ArduinoJson 7. Tested versions are listed in .github/workflows/build.yml.
  *
- *  Libraries Required (PlatformIO / Arduino Library Manager):
- *  ----------------------------------------------------------
- *    adafruit/Adafruit SSD1306     ^2.5.7
- *    adafruit/Adafruit GFX Library ^1.11.5
- *    tzapu/WiFiManager             ^2.0.17
- *    bblanchon/ArduinoJson         ^7.0.4
- *    (WebServer is built into ESP32 Arduino core)
+ * Board options: Partition Scheme "Huge APP", USB CDC On Boot "Enabled".
  *
- *  Author:  [Your Name]
- *  Created: [Date]
- *  License: MIT
- * ============================================================================
+ * License: MIT
  */
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <LittleFS.h>
+#include <NetworkClientSecure.h>
+#include <WebServer.h>
+#include <WiFiManager.h>
+#include <Wire.h>
+#include <time.h>
+#include <vector>
+
+#define FW_VERSION "0.2.0"  // The release workflow checks this against the tag
 
 /* ================================================================
- * SECTION 1:  LIBRARY IMPORTS
- * ================================================================
- *  Core networking, display, filesystem, JSON parsing, and time
- *  synchronization libraries.
- */
-#include <WebServer.h>          // Built-in ESP32 HTTP server
-#include <WiFiManager.h>        // Auto WiFi provisioning & captive portal
-#include <Adafruit_GFX.h>       // Graphics primitives base library
-#include <Adafruit_SSD1306.h>   // SSD1306 OLED driver
-#include <LittleFS.h>           // Lightweight SPIFFS-like filesystem
-#include <HTTPClient.h>         // HTTP client for Steam API calls
-#include <ArduinoJson.h>        // JSON serialization / deserialization
-#include <time.h>               // Standard C time functions
-#include <esp_sntp.h>           // ESP32 NTP client for time sync
+ * CONSTANTS AND TYPES
+ * ================================================================ */
 
-/* ================================================================
- * SECTION 2:  HARDWARE & DISPLAY CONFIGURATION
- * ================================================================
- *  SSD1306 display object and hardware-level defines.
- */
+const int SCREEN_WIDTH  = 128;
+const int SCREEN_HEIGHT = 64;
+const int CHARS_PER_LINE = 21;  // Text size 1
+const uint8_t OLED_ADDRESS = 0x3C;
 
-// --- OLED Display Constants ---
-#define SCREEN_WIDTH  128       // Pixel width of the 0.96" OLED
-#define SCREEN_HEIGHT  64       // Pixel height of the 0.96" OLED
-#define OLED_RESET    -1        // Use software reset (-1) instead of hardware pin
+const char CONFIG_PATH[]     = "/config_pages.txt";
+const char CONFIG_TMP_PATH[] = "/config_pages.tmp";
+const char ADMIN_USER[]      = "admin";
 
-// Instantiate the display object on the default I2C bus (Wire)
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+const int MIN_ROTATION_S = 5;
+const int MAX_ROTATION_S = 300;
 
-/* ================================================================
- * SECTION 3:  CONFIGURATION STORAGE VARIABLES
- * ================================================================
- *  Persistent user credentials loaded from / saved to LittleFS.
- */
-char steam_id[32]  = "";       // Steam ID64 (e.g., "76561198012345678")
-char api_token[64] = "";       // Steam Web API Key (32-char hex string)
+const uint32_t STATUS_INTERVAL_MS  = 60UL * 1000;             // Name, status, age
+const uint32_t PROFILE_INTERVAL_MS = 15UL * 60 * 1000;        // Badges, bans, games
+const uint32_t SCAN_INTERVAL_MS    = 6UL * 60 * 60 * 1000;    // Achievement rescan
+const uint32_t ACHV_PAUSE_MS       = 1000;                    // Between two games
+const uint32_t RETRY_MIN_MS        = 30UL * 1000;             // Doubles per failure
+const uint32_t RETRY_MAX_MS        = PROFILE_INTERVAL_MS;
+const int      ACHV_MAX_TRIES      = 3;                       // Per game
 
-/* ================================================================
- * SECTION 4:  PAGE LAYOUT ARRAYS
- * ================================================================
- *  Each of the 3 display pages has one "big" (large text) slot and
- *  two "small" (normal text) slots. Array indices map to positions
- *  in the statLabels[] / statValues[] arrays defined below.
- *
- *  Layout indices → statLabels index:
- *    0 = User      1 = Level       2 = Playtime
- *    3 = Games     4 = Badges      5 = XP Total
- *    6 = Acct Age  7 = Status      8 = Bans      9 = Achvs
- *
- *  Default page layout:
- *    Page 1 → Big: Level(1),   Small1: Games(3),   Small2: Acct Age(6)
- *    Page 2 → Big: Status(7),  Small1: Playtime(4), Small2: Bans(8)   ← typo in original: uses 4→Badges & 8→Bans
- *    Page 3 → Big: Games(3),   Small1: XP(4),      Small2: Acct Age(6)
- *
- *  NOTE: The original defaults use {1,7,3} / {3,4,4} / {6,8,6}.
- *        Adjust these or use the web UI to customize.
- */
-int page_big[3]     = {1, 7, 3};  // Big-stat index for each of the 3 pages
-int page_small_1[3] = {3, 4, 4};  // Top small-stat index for each page
-int page_small_2[3] = {6, 8, 6};  // Bottom small-stat index for each page
+const uint32_t HTTP_TIMEOUT_MS = 5000;
+const int HTTP_BAD_BODY = -100;  // Our own code: 200 OK, but unusable content
 
-// How many seconds each page stays on-screen before rotating
-int rotationInterval = 10;
+// GPIOs offered for the display. Left out on the ESP32-C3: 11-17 (flash) and
+// 18/19 (USB). Other chips only offer the pins of the selected board.
+#if CONFIG_IDF_TARGET_ESP32C3
+const int I2C_PINS[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21};
+#else
+const int I2C_PINS[] = {SDA, SCL};
+#endif
 
-/* ================================================================
- * SECTION 5:  RUNTIME VARIABLES & CACHING
- * ================================================================
- *  State tracking for display updates, network status, and API
- *  polling intervals.
- */
-unsigned long lastFetch = 0;                  // millis() of last full API fetch
-const unsigned long FETCH_INTERVAL_MS = 900000UL; // 15 minutes between full refreshes
-
-// Human-readable labels (index 0–9) and their current display values
-// These are updated by fetchAndParseProfile() and read by drawDisplay()
-String statLabels[] = {
-  "User",     // 0 — Display name
-  "Level",    // 1 — Steam account level
-  "Playtime", // 2 — Lifetime playtime across all games
-  "Games",    // 3 — Total games owned
-  "Badges",   // 4 — Steam badges collected
-  "XP Total", // 5 — Total experience points
-  "Acct Age", // 6 — Account creation age (years + days)
-  "Status",   // 7 — Online / Offline / In-Game / Away / Busy
-  "Bans",     // 8 — VAC / Community ban status
-  "Achvs"     // 9 — Achievements unlocked / total
+enum Stat {
+  STAT_USER, STAT_LEVEL, STAT_PLAYTIME, STAT_GAMES, STAT_BADGES,
+  STAT_XP, STAT_AGE, STAT_STATUS, STAT_BANS, STAT_ACHIEVEMENTS,
+  NUM_STATS
 };
 
-// Current values for each stat slot; updated during API fetch
-String statValues[] = {
-  "Loading...", // 0
-  "-",          // 1
-  "-",          // 2
-  "-",          // 3
-  "-",          // 4
-  "-",          // 5
-  "-",          // 6
-  "Offline",    // 7
-  "Good",       // 8
-  "-/-"         // 9
+struct Config {
+  String steamId;
+  String apiKey;
+  String password;  // Settings page password; empty = no login
+  int pageBig[3]    = {STAT_LEVEL, STAT_STATUS, STAT_GAMES};
+  int pageSmall1[3] = {STAT_GAMES, STAT_BADGES, STAT_BADGES};
+  int pageSmall2[3] = {STAT_AGE, STAT_BANS, STAT_AGE};
+  int rotationSeconds = 10;
+  int sdaPin = SDA;
+  int sclPin = SCL;
 };
 
-// Flag: when true, the OLED buffer is redrawn on the next loop tick
-bool needDisplayUpdate = true;
+// A periodic Steam request. Failures are retried with increasing delays.
+struct Job {
+  const char *name;
+  bool (*run)();
+  uint32_t interval;
+  uint32_t last;
+  uint32_t wait;
+  int failures;
+};
 
-// Track WiFi connection state changes to trigger display refresh
-int lastWifiStatus = -1;
+// Reads one HTTP response body, handling Content-Length and chunked transfers.
+// Lets responses of any size be parsed without storing them in memory.
+class BodyReader {
+public:
+  BodyReader(Client &client, long contentLength, bool chunked)
+    : _client(client), _chunked(chunked),
+      _untilClose(!chunked && contentLength < 0),
+      _left(chunked || contentLength < 0 ? 0 : contentLength) {}
 
-// Which page (0, 1, or 2) is currently displayed
-int currentPage = 0;
-unsigned long lastPageSwitch = 0; // millis() of last page rotation
-
-/* ================================================================
- * SECTION 6:  ACHIEVEMENT BATCHING STATE
- * ================================================================
- *  Achievement data is fetched incrementally in small batches to
- *  avoid overwhelming the ESP32's limited PSRAM / heap. Each loop
- *  iteration processes up to ACHV_BATCH_SIZE games.
- */
-uint32_t ownedAppIds[300];   // Buffer for collected AppIDs from game library
-int ownedAppIdCount = 0;     // Number of valid entries in ownedAppIds[]
-
-unsigned long totalAchieved = 0;   // Running sum of unlocked achievements
-unsigned long totalPossible = 0;   // Running sum of total available achievements
-
-int achvFetchIndex = 0;            // Current position in ownedAppIds[] queue
-unsigned long lastAchvFetch = 0;   // millis() of last achievement batch fetch
-
-const unsigned long ACHV_FETCH_INTERVAL_MS = 1000;  // 1s cooldown between batches
-const int ACHV_BATCH_SIZE = 5;                       // Max games per batch cycle
-
-/* ================================================================
- * SECTION 7:  WEB SERVER INSTANCE
- * ================================================================
- *  Lightweight HTTP server running on port 80 for configuration UI.
- */
-WebServer server(80);
-
-/* ================================================================
- * SECTION 8:  DISPLAY HELPER FUNCTIONS
- * ================================================================
- *  All OLED rendering logic lives here. Each function clears the
- *  buffer, draws its layout, and calls display.display() to push
- *  to the screen via I2C.
- */
-
-/**
- * @brief Renders the captive-portal hotspot active screen.
- * @param ssid  The SSID of the ESP32's access point.
- *
- * Called by WiFiManager's AP callback so the user sees their
- * configuration SSID on the OLED while connecting from a phone.
- */
-void drawHotspotInfo(const char* ssid) {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-
-  // --- Title banner ---
-  display.setCursor(0, 0);
-  display.println("== HOTSPOT ACTIVE ==");
-  display.drawLine(0, 10, SCREEN_WIDTH, 10, SSD1306_WHITE);
-
-  // --- SSID information ---
-  display.setCursor(0, 16);
-  display.print("SSID: ");
-  display.println(ssid);
-
-  // --- Default AP IP address ---
-  display.setCursor(0, 28);
-  display.print("IP:   192.168.4.1");
-
-  // --- Instructions ---
-  display.setCursor(0, 44);
-  display.println("Connect to WiFi");
-  display.setCursor(0, 54);
-  display.println("to setup device.");
-
-  display.display();  // Push buffer to OLED
-}
-
-/**
- * @brief WiFiManager AP-mode callback.
- *
- * Invoked automatically when WiFiManager enters configuration
- * portal mode (no saved credentials or connection failed).
- * Prints debug info to Serial and updates the OLED.
- */
-void configModeCallback(WiFiManager *myWiFiManager) {
-  Serial.println("[WIFI] Entered Configuration Mode.");
-  Serial.print("[WIFI] Config SSID: ");
-  Serial.println(myWiFiManager->getConfigPortalSSID());
-
-  // Reflect the hotspot SSID on the OLED display
-  drawHotspotInfo(myWiFiManager->getConfigPortalSSID().c_str());
-}
-
-/**
- * @brief Renders a "setup required" prompt on the OLED.
- *
- * Shown when the ESP is connected to WiFi but no Steam
- * credentials have been configured yet. Displays the local
- * IP so the user can open the web UI in their browser.
- */
-void drawSetupPrompt() {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-
-  display.setCursor(0, 0);
-  display.println("  == NEED SETUP ==");
-  display.drawLine(0, 12, SCREEN_WIDTH, 12, SSD1306_WHITE);
-
-  display.setCursor(0, 24);
-  display.println("Open browser to:");
-  display.setCursor(0, 36);
-  display.print("http://");
-  display.println(WiFi.localIP());
-
-  display.display();
-}
-
-/**
- * @brief Main display rendering function.
- * @param isConnected  Whether the ESP32 currently has a WiFi link.
- *
- * Draws the full 3-slot stat page: a centered username header,
- * a network-status spinner icon, a large "big" stat, and two
- * smaller sub-stats. Uses pageBig/pageSmall_1/pageSmall_2 arrays
- * to determine which stat indices to show for the current page.
- */
-void drawDisplay(bool isConnected) {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-
-  // --- Header: Centered Username (index 0) ---
-  display.setTextSize(1);
-  String userHeader = statValues[0];
-
-  // Truncate long names to fit the 128px screen
-  if (userHeader.length() > 14)
-    userHeader = userHeader.substring(0, 12) + "..";
-
-  // Calculate horizontal centering offset using getTextBounds()
-  int16_t hX1, hY1;
-  uint16_t hW, hH;
-  display.getTextBounds(userHeader, 0, 0, &hX1, &hY1, &hW, &hH);
-  int headerX = (SCREEN_WIDTH - hW) / 2;
-
-  display.setCursor(headerX, 0);
-  display.print(userHeader);
-
-  // --- Network Status Spinner (top-right corner) ---
-  if (!isConnected) {
-    // Blinking dot when not connected (toggles every 500ms)
-    if ((millis() / 500) % 2 == 0)
-      display.fillRect(124, 2, 2, 2, SSD1306_WHITE);
-  } else {
-    // 4-frame rotating spinner (changes every 10 seconds)
-    int spinnerState = (millis() / 10000) % 4;
-    switch (spinnerState) {
-      case 0: display.drawFastVLine(124, 0, 6, SSD1306_WHITE);  break; // Vertical line
-      case 1: display.drawLine(122, 5, 127, 0, SSD1306_WHITE); break; // Diagonal ↘
-      case 2: display.drawFastHLine(122, 2, 6, SSD1306_WHITE); break; // Horizontal line
-      case 3: display.drawLine(122, 0, 127, 5, SSD1306_WHITE); break; // Diagonal ↙
+  // Next body byte, or -1 at the end of the body or on error.
+  int read() {
+    if (_unread >= 0) {
+      int c = _unread;
+      _unread = -1;
+      return c;
     }
-  }
-
-  // Separator line below header
-  display.drawFastHLine(0, 9, SCREEN_WIDTH, SSD1306_WHITE);
-
-  // --- Determine which stat indices to show for current page ---
-  int activeBig    = page_big[currentPage];
-  int activeSmall1 = page_small_1[currentPage];
-  int activeSmall2 = page_small_2[currentPage];
-
-  // --- Big Stat (large font) ---
-  display.setTextSize(1);
-  display.setCursor(0, 14);
-  display.print(statLabels[activeBig] + ":");
-
-  display.setTextSize(2);  // Doubled size for the value
-  display.setCursor(0, 24);
-
-  String bigVal = statValues[activeBig];
-  // Truncate very long values to prevent overflow past 128px
-  if (bigVal.length() > 10)
-    bigVal = bigVal.substring(0, 8) + "..";
-  display.print(bigVal);
-
-  // --- Small Stats (normal font, two rows) ---
-  display.setTextSize(1);
-
-  // Top small stat (row 1)
-  display.setCursor(0, 44);
-  display.print(statLabels[activeSmall1] + ": ");
-  display.print(statValues[activeSmall1]);
-
-  // Bottom small stat (row 2)
-  display.setCursor(0, 54);
-  display.print(statLabels[activeSmall2] + ": ");
-  display.print(statValues[activeSmall2]);
-
-  display.display();  // Push complete frame to OLED
-}
-
-/* ================================================================
- * SECTION 9:  LITTLEFS FILE I/O
- * ================================================================
- *  Persistent storage for all user configuration. File format is
- *  a simple newline-delimited text file at /config_pages.txt:
- *
- *    Line 1:  steam_id
- *    Line 2:  api_token
- *    Line 3–5:  page_big[0..2]
- *    Line 6–8:  page_small_1[0..2]
- *    Line 9–11: page_small_2[0..2]
- *    Line 12: rotationInterval
- */
-
-/**
- * @brief Loads configuration from LittleFS on startup.
- *
- * Opens /config_pages.txt and parses each line into the
- * corresponding global variables. If the file doesn't exist
- * or LittleFS fails to mount, defaults are retained.
- */
-void loadConfigFile() {
-  // Mount LittleFS (true = format if corrupted)
-  if (!LittleFS.begin(true)) {
-    Serial.println("[FS] Failed to mount LittleFS");
-    return;
-  }
-
-  // Check if config file exists
-  if (LittleFS.exists("/config_pages.txt")) {
-    File configFile = LittleFS.open("/config_pages.txt", "r");
-    if (configFile) {
-      // --- Read Steam credentials ---
-      String idStr = configFile.readStringUntil('\n');
-      idStr.trim();
-      idStr.toCharArray(steam_id, 32);
-
-      String tokStr = configFile.readStringUntil('\n');
-      tokStr.trim();
-      tokStr.toCharArray(api_token, 64);
-
-      // --- Read page layout arrays (3 values each) ---
-      for (int i = 0; i < 3; i++) {
-        if (configFile.available())
-          page_big[i] = configFile.readStringUntil('\n').toInt();
-        if (configFile.available())
-          page_small_1[i] = configFile.readStringUntil('\n').toInt();
-        if (configFile.available())
-          page_small_2[i] = configFile.readStringUntil('\n').toInt();
+    if (_done || _failed) return -1;
+    if (!_untilClose) {
+      if (_left == 0 && !(_chunked && nextChunk())) {
+        if (!_failed) _done = true;
+        return -1;
       }
-
-      // --- Read rotation interval ---
-      if (configFile.available())
-        rotationInterval = configFile.readStringUntil('\n').toInt();
-      if (rotationInterval < 5)
-        rotationInterval = 5;  // Enforce minimum 5-second rotation
-
-      configFile.close();
-      Serial.println("[FS] Configuration loaded from LittleFS.");
+      _left--;
     }
-  } else {
-    Serial.println("[FS] No config file found; using defaults.");
-  }
-}
-
-/**
- * @brief Saves current configuration to LittleFS.
- *
- * Called after the user submits the web UI form. Overwrites
- * /config_pages.txt with all current global settings.
- */
-void saveConfigFile() {
-  File configFile = LittleFS.open("/config_pages.txt", "w");
-  if (!configFile) {
-    Serial.println("[FS] Failed to open file for writing.");
-    return;
+    return raw();
   }
 
-  configFile.println(steam_id);
-  configFile.println(api_token);
-
-  // Write all 9 page layout values
-  for (int i = 0; i < 3; i++) {
-    configFile.println(page_big[i]);
-    configFile.println(page_small_1[i]);
-    configFile.println(page_small_2[i]);
+  size_t readBytes(char *out, size_t length) {
+    size_t n = 0;
+    int c;
+    while (n < length && (c = read()) >= 0) out[n++] = (char)c;
+    return n;
   }
 
-  configFile.println(rotationInterval);
-  configFile.close();
+  int readNonSpace() {
+    int c;
+    do c = read(); while (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+    return c;
+  }
 
-  Serial.println("[FS] Configuration saved to LittleFS.");
-  needDisplayUpdate = true;  // Trigger a display refresh
-}
+  void unread(int c) { _unread = c; }
+
+  // True once the whole body was received, false if it was cut short.
+  bool drain() {
+    while (read() >= 0) {}
+    return _done;
+  }
+
+private:
+  int raw() {
+    if (_pos == _len) {
+      uint32_t start = millis();
+      while (_client.available() <= 0) {
+        if (!_client.connected()) {
+          if (_untilClose) _done = true; else _failed = true;
+          return -1;
+        }
+        if (millis() - start >= HTTP_TIMEOUT_MS) {
+          _failed = true;
+          return -1;
+        }
+        delay(1);
+      }
+      _len = _client.read(_buffer, sizeof(_buffer));
+      _pos = 0;
+      if (_len <= 0) {
+        _len = 0;
+        _failed = true;
+        return -1;
+      }
+    }
+    return _buffer[_pos++];
+  }
+
+  // Reads the next chunk header. False after the last chunk or on error.
+  bool nextChunk() {
+    int c;
+    if (!_firstChunk) {
+      while ((c = raw()) != '\n') if (c < 0) return false;
+    }
+    _firstChunk = false;
+
+    long size = 0;
+    int digits = 0;
+    bool inSize = true;
+    while ((c = raw()) != '\n') {
+      if (c < 0) return false;
+      if (inSize && isxdigit(c) && digits < 7) {
+        size = size * 16 + (isdigit(c) ? c - '0' : tolower(c) - 'a' + 10);
+        digits++;
+      } else {
+        inSize = false;
+      }
+    }
+    if (digits == 0) {
+      _failed = true;
+      return false;
+    }
+    if (size > 0) {
+      _left = size;
+      return true;
+    }
+    // Last chunk: skip trailers up to and including the empty line
+    int lineLength = 0;
+    while ((c = raw()) >= 0) {
+      if (c == '\n') {
+        if (lineLength == 0) return false;
+        lineLength = 0;
+      } else if (c != '\r') {
+        lineLength++;
+      }
+    }
+    return false;
+  }
+
+  Client &_client;
+  bool _chunked;
+  bool _untilClose;
+  long _left;
+  bool _firstChunk = true;
+  bool _done = false;
+  bool _failed = false;
+  int _unread = -1;
+  uint8_t _buffer[256];
+  int _len = 0;
+  int _pos = 0;
+};
 
 /* ================================================================
- * SECTION 10:  LOCAL WEB SERVER — HTML GENERATION & ROUTE HANDLERS
- * ================================================================
- *  A single-page web UI styled with Steam's dark color palette.
- *  Routes:
- *    GET  /          — Main configuration form
- *    POST /save      — Accept form data, save to LittleFS
- *    POST /reset_wifi — Wipe WiFi credentials and restart
- */
+ * STATE
+ * ================================================================ */
 
-/**
- * @brief Generates <option> HTML elements for stat-select dropdowns.
- * @param selectedValue  The currently selected stat index.
- * @return HTML string of all <option> tags with the correct one marked selected.
- */
-String generateSelectOptions(int selectedValue) {
-  String out = "";
-  for (int i = 0; i < 10; i++) {  // 10 stat labels total (indices 0–9)
-    out += "<option value='" + String(i) + "' ";
-    out += (selectedValue == i ? "selected" : "");
-    out += ">" + statLabels[i] + "</option>";
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+WebServer server(80);
+NetworkClientSecure steamClient;  // Kept open between requests
+HTTPClient http;
+
+Config config;
+
+const char *const statLabels[NUM_STATS] = {
+  "User", "Level", "Playtime", "Games", "Badges",
+  "XP Total", "Acct Age", "Status", "Bans", "Achvs"
+};
+String statValues[NUM_STATS];
+
+bool needDisplayUpdate = true;
+int currentPage = 0;
+uint32_t lastPageSwitch = 0;
+
+// Achievement scan: one request per game, totals published when it completes
+std::vector<uint32_t> scanAppIds;
+size_t scanPosition = 0;
+bool scanActive = false;
+bool scanEverDone = false;     // Has a total been shown yet?
+bool scanSkippedGames = false; // Some games kept failing; total is approximate
+bool scanSawPrivate = false;
+int scanTries = 0;             // Failed attempts for the current game
+int scanFailures = 0;          // Consecutive failures, for the retry delay
+uint32_t scanUnlocked = 0;
+uint32_t scanTotal = 0;
+uint32_t lastScanStart = 0;
+uint32_t lastAchvRequest = 0;
+uint32_t achvWait = 0;
+
+/* ================================================================
+ * HELPERS
+ * ================================================================ */
+
+// Updates a stat and schedules a redraw if it changed.
+void setStat(int index, const String &value) {
+  if (statValues[index] == value) return;
+  statValues[index] = value;
+  needDisplayUpdate = true;
+}
+
+// Strict integer parsing: digits only, within [low, high].
+bool parseNumber(const String &text, int low, int high, int &out) {
+  if (text.length() == 0 || text.length() > 6) return false;
+  for (size_t i = 0; i < text.length(); i++) {
+    if (!isdigit((unsigned char)text[i])) return false;
+  }
+  long value = text.toInt();
+  if (value < low || value > high) return false;
+  out = (int)value;
+  return true;
+}
+
+bool isI2cPin(int pin) {
+  for (int candidate : I2C_PINS) {
+    if (candidate == pin) return true;
+  }
+  return false;
+}
+
+bool isAlphanumeric(const String &text) {
+  for (size_t i = 0; i < text.length(); i++) {
+    if (!isalnum((unsigned char)text[i])) return false;
+  }
+  return true;
+}
+
+String htmlEscape(const String &text) {
+  String out;
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = text[i];
+    switch (c) {
+      case '&':  out += "&amp;";  break;
+      case '<':  out += "&lt;";   break;
+      case '>':  out += "&gt;";   break;
+      case '"':  out += "&quot;"; break;
+      case '\'': out += "&#39;";  break;
+      default:   out += c;
+    }
   }
   return out;
 }
 
-/**
- * @brief Handles GET / — Renders the full configuration web page.
- *
- * Builds the HTML string inline with embedded CSS styled after
- * Steam's dark theme. Includes inputs for Steam ID, API key,
- * rotation speed, and three page-layout dropdown groups.
- */
-void handleRoot() {
-  String html = R"(<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                  "<meta name='viewport' content='width=device-width, initial-scale=1'>)";
-
-  // --- Embedded CSS (Steam-inspired dark theme) ---
-  html += "<style>body{font-family:sans-serif;background:#1b2838;color:#c7d5e0;padding:20px;}";
-  html += ".card{background:#171a21;padding:20px;border-radius:5px;max-width:450px;margin:auto;box-shadow:0 4px 8px rgba(0,0,0,0.3);}";
-  html += "h2, h3{color:#66c0f4;margin-top:0;}";
-  html += "input[type=text], select{width:100%;padding:8px;box-sizing:border-box;background:#2a475e;color:#fff;border:1px solid #1b2838;border-radius:3px;margin-bottom:5px;}";
-  html += ".btn{background:#5c7e10;color:#fff;border:0;padding:10px 15px;cursor:pointer;border-radius:3px;width:100%;font-weight:bold;margin-top:15px;}";
-  html += ".btn:hover{background:#7a9c1e;}";
-  html += ".btn-warn{background:#a32a2a;margin-top:25px;}";
-  html += ".btn-warn:hover{background:#c43b3b;}";
-  html += "hr{border:0;border-top:1px solid #2a475e;margin:20px 0;}";
-  html += ".row{margin-bottom:12px;}";
-  html += ".pg-box{background:#202530;padding:12px;border-radius:4px;margin-bottom:15px;border-left:4px solid #66c0f4;}";
-  html += ".hint{font-size:0.8em;color:#66c0f4;text-decoration:none;display:inline-block;margin-top:2px;margin-bottom:8px;}";
-  html += ".hint:hover{text-decoration:underline;}</style></head><body>";
-
-  // --- Card container and form opening ---
-  html += "<div class='card'><h2>Steam Monitor Setup</h2>";
-  html += "<form action='/save' method='POST'>";
-
-  // --- Steam ID64 input ---
-  html += "<div class='row'><label><b>Steam ID64:</b></label><br>";
-  html += "<input type='text' name='steam_id' value='" + String(steam_id) + "' placeholder='e.g., 7656119...'>";
-  html += "<a class='hint' href='https://steamid.io/' target='_blank'>Find your SteamID64 number &rarr;</a>";
-  html += "</div>";
-
-  // --- Steam Web API Key input ---
-  html += "<div class='row'><label><b>Steam Web API Key:</b></label><br>";
-  html += "<input type='text' name='api_token' value='" + String(api_token) + "' placeholder='Enter your Steam API Key'>";
-  html += "<a class='hint' href='https://steamcommunity.com/dev/apikey' target='_blank'>Get Steam API Key &rarr;</a>";
-  html += "</div><hr>";
-
-  // --- Rotation speed input ---
-  html += "<div class='row'><label><b>🔄 Page Rotation Speed (Seconds):</b></label><br>";
-  html += "<input type='number' name='rot_speed' min='5' max='300' value='" + String(rotationInterval) + "' style='width:100%;padding:8px;background:#2a475e;color:#fff;border:1px solid #1b2838;border-radius:3px;'>";
-  html += "</div><hr>";
-
-  // --- Per-page layout dropdowns (3 pages × 3 slots) ---
-  for (int i = 0; i < 3; i++) {
-    html += "<div class='pg-box'><h3>📄 Page " + String(i + 1) + " Layout</h3>";
-    html += "<div class='row'><label>⭐ Main Highlight Stat (Big Size):</label><br>";
-    html += "<select name='p" + String(i) + "_big'>" + generateSelectOptions(page_big[i]) + "</select></div>";
-    html += "<div class='row'><label>▫ Sub Stat Slot 1 (Small):</label><br>";
-    html += "<select name='p" + String(i) + "_s1'>" + generateSelectOptions(page_small_1[i]) + "</select></div>";
-    html += "<div class='row'><label>▫ Sub Stat Slot 2 (Small):</label><br>";
-    html += "<select name='p" + String(i) + "_s2'>" + generateSelectOptions(page_small_2[i]) + "</select></div>";
-    html += "</div>";
+// The OLED font only covers ASCII: show one '?' per other character.
+String toDisplayText(const String &utf8) {
+  String out;
+  for (size_t i = 0; i < utf8.length(); i++) {
+    uint8_t c = (uint8_t)utf8[i];
+    if (c >= 0x20 && c < 0x7F) out += (char)c;
+    else if ((c & 0xC0) != 0x80) out += '?';  // Skip UTF-8 continuation bytes
   }
-
-  // --- Submit and reset buttons ---
-  html += "<input type='submit' value='Save All Settings' class='btn'></form>";
-  html += "<hr><form action='/reset_wifi' method='POST' onsubmit=\"return confirm('Reset Wi-Fi?');\">";
-  html += "<input type='submit' value='Reset Wi-Fi Settings' class='btn btn-warn'></form>";
-  html += "</div></body></html>";
-
-  server.send(200, "text/html", html);
+  return out;
 }
 
-/**
- * @brief Handles POST /save — Processes form submission.
- *
- * Extracts all POST parameters, updates global variables,
- * persists to LittleFS, and returns a success page that
- * auto-redirects back to the main form after 1.5 seconds.
- */
-void handleSave() {
-  // --- Extract credentials ---
-  if (server.hasArg("steam_id"))
-    server.arg("steam_id").toCharArray(steam_id, 32);
-  if (server.hasArg("api_token"))
-    server.arg("api_token").toCharArray(api_token, 64);
-  if (server.hasArg("rot_speed"))
-    rotationInterval = server.arg("rot_speed").toInt();
-
-  // --- Extract page layout selections ---
-  for (int i = 0; i < 3; i++) {
-    String bigKey = "p" + String(i) + "_big";
-    String s1Key  = "p" + String(i) + "_s1";
-    String s2Key  = "p" + String(i) + "_s2";
-
-    if (server.hasArg(bigKey)) page_big[i]     = server.arg(bigKey).toInt();
-    if (server.hasArg(s1Key))  page_small_1[i] = server.arg(s1Key).toInt();
-    if (server.hasArg(s2Key))  page_small_2[i] = server.arg(s2Key).toInt();
-  }
-
-  // Persist to filesystem and reset the fetch cache timer
-  saveConfigFile();
-  lastFetch = 0;
-
-  // Send success confirmation with auto-redirect
-  server.send(200, "text/html",
-    "<html><body style='background:#1b2838;color:#fff;font-family:sans-serif;text-align:center;padding-top:50px;'>"
-    "<h2>Configuration Saved Successfully!</h2>"
-    "</body><script>setTimeout(function(){window.location.href='/';},1500);</script></html>");
+String fitText(const String &text, size_t maxChars) {
+  if (text.length() <= maxChars) return text;
+  return text.substring(0, maxChars - 2) + "..";
 }
 
-/**
- * @brief Handles POST /reset_wifi — Wipes WiFiManager credentials.
- *
- * Sends a brief confirmation page, resets stored WiFi settings,
- * and restarts the ESP32 to re-enter captive-portal mode.
- */
-void handleWifiReset() {
-  server.send(200, "text/html",
-    "<html><body style='background:#1b2838;color:#fff;font-family:sans-serif;text-align:center;padding-top:50px;'>"
-    "<h2>Resetting Wi-Fi...</h2></body></html>");
-
-  delay(1000);  // Allow the HTTP response to fully transmit
-
-  WiFiManager wm;
-  wm.resetSettings();   // Delete stored SSID/password
-  ESP.restart();        // Reboot to re-enter setup mode
+uint32_t retryDelay(int failures) {
+  uint32_t wait = RETRY_MIN_MS;
+  while (--failures > 0 && wait < RETRY_MAX_MS) wait *= 2;
+  return wait < RETRY_MAX_MS ? wait : RETRY_MAX_MS;
 }
 
 /* ================================================================
- * SECTION 11:  STEAM API DATA FETCHING
- * ================================================================
- *  Calls four separate Steam Web API endpoints to gather:
- *    1. Player Summary     → Username, account age, presence status
- *    2. Player Badges      → Level, XP, badge count
- *    3. Player Bans        → VAC & Community ban status
- *    4. Owned Games        → Game count, playtime, AppID list
- *
- *  Uses streaming JSON deserialization for the large games
- *  response to avoid heap overflow.
- */
+ * DISPLAY
+ * ================================================================ */
 
-/**
- * @brief Fetches and parses all Steam profile data.
- * @param targetId  Steam ID64 string.
- * @param apiKey    Steam Web API key.
- * @return true if at least one API call succeeded.
- *
- * Side effects:
- *   - Populates statValues[] array (indices 0–8)
- *   - Collects AppIDs into ownedAppIds[] for later achievement fetching
- *   - Resets achievement batcher counters
- */
-bool fetchAndParseProfile(const char* targetId, const char* apiKey) {
-  // --- Guard: skip if credentials are not configured ---
-  if (targetId[0] == '\0' || apiKey[0] == '\0') {
-    Serial.println("[ERROR] Steam ID or API Key is blank. Skipping fetch.");
-    return false;
-  }
+void drawHotspotInfo(const String &ssid) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("== HOTSPOT ACTIVE ==");
+  display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
+  display.setCursor(0, 16);
+  display.print("SSID: " + ssid);
+  display.setCursor(0, 28);
+  display.print("IP:   192.168.4.1");
+  display.setCursor(0, 44);
+  display.print("Connect to WiFi");
+  display.setCursor(0, 54);
+  display.print("to setup device.");
+  display.display();
+}
 
-  HTTPClient http;
-  DynamicJsonDocument doc(3072);  // Small doc for summary / badges / bans
-  bool summarySuccess = false;
-  bool badgeSuccess   = false;
+void configModeCallback(WiFiManager *manager) {
+  Serial.println("[WIFI] Setup hotspot started: " + manager->getConfigPortalSSID());
+  drawHotspotInfo(manager->getConfigPortalSSID());
+}
 
-  Serial.println("\n=== Starting Steam API Data Fetch ===");
-  Serial.print("[DEBUG] Target SteamID64: ");
-  Serial.println(targetId);
+void drawSetupPrompt() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("  == NEED SETUP ==");
+  display.drawFastHLine(0, 12, SCREEN_WIDTH, SSD1306_WHITE);
+  display.setCursor(0, 24);
+  display.print("Open browser to:");
+  display.setCursor(0, 36);
+  display.print("http://" + WiFi.localIP().toString());
+  display.display();
+}
 
-  // --- Reset achievement batcher for a fresh library scan ---
-  ownedAppIdCount = 0;
-  achvFetchIndex  = 0;
-  totalAchieved   = 0;
-  totalPossible   = 0;
-  statValues[9]   = "0/0";
+void drawSmallStat(int y, int stat) {
+  display.setCursor(0, y);
+  display.print(fitText(String(statLabels[stat]) + ": " + toDisplayText(statValues[stat]),
+                        CHARS_PER_LINE));
+}
 
-  // ============================================================
-  // API CALL 1: Player Summary
-  // ============================================================
-  // Endpoint: ISteamUser/GetPlayerSummaries
-  // Returns:  personaname, timecreated, personastate, gameextrainfo
-  // ============================================================
-  String urlSummary =
-    "http://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/"
-    "?key=" + String(apiKey)
-    + "&steamids=" + String(targetId);
+void drawStats(bool isConnected) {
+  display.clearDisplay();
+  display.setTextSize(1);
 
-  Serial.println("[FETCH] 1/4 — Player Summary...");
-  http.begin(urlSummary);
-  int httpCode = http.GET();
+  // Header: centered user name (6 px per character)
+  String user = fitText(toDisplayText(statValues[STAT_USER]), 14);
+  display.setCursor((SCREEN_WIDTH - 6 * (int)user.length()) / 2, 0);
+  display.print(user);
 
-  if (httpCode == 200) {
-    String payload = http.getString();
-    DeserializationError error = deserializeJson(doc, payload);
-
-    if (!error && doc["response"]["players"][0]) {
-      JsonObject player = doc["response"]["players"][0];
-
-      // --- Index 0: Username ---
-      statValues[0] = player["personaname"].as<String>();
-      Serial.print("[DATA] Username: ");
-      Serial.println(statValues[0]);
-
-      // --- Index 6: Account Age (calculated from timecreated) ---
-      if (!player["timecreated"].isNull()) {
-        long creationTime = player["timecreated"].as<long>();
-        long currentTime  = time(nullptr);  // Requires successful NTP sync
-
-        if (currentTime > creationTime && currentTime > 1000000) {
-          long ageSeconds = currentTime - creationTime;
-          long ageYears   = ageSeconds / (365L * 24L * 3600L);
-          long ageDays    = (ageSeconds % (365L * 24L * 3600L)) / (24L * 3600L);
-          statValues[6] = String(ageYears) + "y " + String(ageDays) + "d";
-        } else {
-          statValues[6] = "NTP Err";
-        }
-      } else {
-        statValues[6] = "Private";
-      }
-
-      // --- Index 7: Online / Offline / In-Game Status ---
-      if (!player["gameextrainfo"].isNull()) {
-        // Currently playing — show game name
-        statValues[7] = player["gameextrainfo"].as<String>();
-      } else {
-        // Map personastate enum to human-readable string
-        int state = player["personastate"].as<int>();
-        switch (state) {
-          case 0: statValues[7] = "Offline"; break;
-          case 1: statValues[7] = "Online";  break;
-          case 2: statValues[7] = "Busy";    break;
-          case 3: statValues[7] = "Away";    break;
-          default: statValues[7] = "Online"; break;
-        }
-      }
-      Serial.print("[DATA] Status: ");
-      Serial.println(statValues[7]);
-      summarySuccess = true;
-    }
+  // Top right: slow spinner when connected, blinking dot when not
+  if (!isConnected) {
+    if ((millis() / 500) % 2 == 0) display.fillRect(124, 2, 2, 2, SSD1306_WHITE);
   } else {
-    Serial.print("[WARN] Summary call failed — HTTP " + String(httpCode));
-  }
-  http.end();
-  doc.clear();
-
-  // ============================================================
-  // API CALL 2: Badges, Level & XP
-  // ============================================================
-  // Endpoint: IPlayerService/GetBadges
-  // Returns:  player_level, player_xp, badges[] array
-  // ============================================================
-  String urlBadges =
-    "http://api.steampowered.com/IPlayerService/GetBadges/v1/"
-    "?key=" + String(apiKey)
-    + "&steamid=" + String(targetId);
-
-  Serial.println("[FETCH] 2/4 — Badges & Levels...");
-  http.begin(urlBadges);
-  httpCode = http.GET();
-
-  if (httpCode == 200) {
-    String payload = http.getString();
-    DeserializationError error = deserializeJson(doc, payload);
-
-    if (!error && !doc["response"].isNull()) {
-      JsonObject resp = doc["response"];
-
-      statValues[1] = resp["player_level"].isNull()
-        ? "Private" : resp["player_level"].as<String>();   // Index 1: Level
-      statValues[5] = resp["player_xp"].isNull()
-        ? "Private" : resp["player_xp"].as<String>();      // Index 5: XP
-
-      if (!resp["badges"].isNull()) {
-        statValues[4] = String(resp["badges"].as<JsonArray>().size());  // Index 4: Badge count
-      } else {
-        statValues[4] = "0";
-      }
-      badgeSuccess = true;
-      Serial.println("[SUCCESS] Badges data parsed.");
+    switch ((millis() / 10000) % 4) {
+      case 0: display.drawFastVLine(124, 0, 6, SSD1306_WHITE); break;
+      case 1: display.drawLine(122, 5, 127, 0, SSD1306_WHITE); break;
+      case 2: display.drawFastHLine(122, 2, 6, SSD1306_WHITE); break;
+      case 3: display.drawLine(122, 0, 127, 5, SSD1306_WHITE); break;
     }
-  } else {
-    Serial.print("[WARN] Badges call failed — HTTP " + String(httpCode));
   }
-  http.end();
-  doc.clear();
+  display.drawFastHLine(0, 9, SCREEN_WIDTH, SSD1306_WHITE);
 
-  // ============================================================
-  // API CALL 3: Moderation / Ban Records
-  // ============================================================
-  // Endpoint: ISteamUser/GetPlayerBans
-  // Returns:  VACBanned (bool), CommunityBanned (bool)
-  // ============================================================
-  String urlBans =
-    "http://api.steampowered.com/ISteamUser/GetPlayerBans/v1/"
-    "?key=" + String(apiKey)
-    + "&steamids=" + String(targetId);
+  int big = config.pageBig[currentPage];
+  display.setCursor(0, 14);
+  display.print(String(statLabels[big]) + ":");
+  display.setTextSize(2);
+  display.setCursor(0, 24);
+  display.print(fitText(toDisplayText(statValues[big]), 10));
 
-  Serial.println("[FETCH] 3/4 — Moderation Records...");
-  http.begin(urlBans);
-  httpCode = http.GET();
-
-  if (httpCode == 200) {
-    String payload = http.getString();
-    DeserializationError error = deserializeJson(doc, payload);
-
-    if (!error && doc["players"][0]) {
-      JsonObject banData = doc["players"][0];
-      bool vacBanned       = banData["VACBanned"].as<bool>();
-      bool communityBanned = banData["CommunityBanned"].as<bool>();
-
-      // Index 8: Ban status summary
-      if (vacBanned || communityBanned) {
-        statValues[8] = "Flagged/Ban";
-      } else {
-        statValues[8] = "Clean";
-      }
-      Serial.print("[DATA] Standing: ");
-      Serial.println(statValues[8]);
-    }
-  } else {
-    Serial.print("[WARN] Bans call failed — HTTP " + String(httpCode));
-  }
-  http.end();
-  doc.clear();
-
-  // ============================================================
-  // API CALL 4: Owned Games (streaming parse)
-  // ============================================================
-  // Endpoint: IPlayerService/GetOwnedGames
-  // Returns:  game_count, games[] with playtime_forever, appid
-  // NOTE: Uses getStream() for large responses to avoid heap issues
-  // ============================================================
-  String urlGames =
-    "http://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
-    "?key=" + String(apiKey)
-    + "&steamid=" + String(targetId)
-    + "&include_appinfo=0&include_played_free_games=1";
-
-  Serial.println("[FETCH] 4/4 — Game Library (streaming)...");
-  http.begin(urlGames);
-  httpCode = http.GET();
-
-  if (httpCode == 200) {
-    // Larger doc for the games array
-    DynamicJsonDocument bigDoc(16384);
-    WiFiClient& stream = http.getStream();
-
-    DeserializationError error = deserializeJson(bigDoc, stream);
-
-    if (!error && !bigDoc["response"].isNull()) {
-      JsonObject resp = bigDoc["response"];
-
-      // --- Index 3: Total games count ---
-      statValues[3] = resp["game_count"].isNull()
-        ? "0" : resp["game_count"].as<String>();
-
-      // --- Index 2: Total playtime + collect AppIDs for achievements ---
-      if (!resp["games"].isNull()) {
-        JsonArray gamesArray = resp["games"].as<JsonArray>();
-        unsigned long totalMinutes = 0;
-
-        for (JsonObject game : gamesArray) {
-          // Accumulate playtime (minutes)
-          totalMinutes += game["playtime_forever"].as<unsigned long>();
-
-          // Collect AppIDs (capped at 300 to fit the buffer)
-          if (ownedAppIdCount < 300) {
-            ownedAppIds[ownedAppIdCount++] = game["appid"].as<uint32_t>();
-          }
-        }
-
-        // Convert minutes → "X days Y hours" format
-        unsigned long playDays  = totalMinutes / (24UL * 60UL);
-        unsigned long playHours = (totalMinutes % (24UL * 60UL)) / 60UL;
-        statValues[2] = String(playDays) + "d " + String(playHours) + "h";
-      } else {
-        statValues[2] = "Private";  // Game details are private
-      }
-      Serial.println("[SUCCESS] Games library parsed via direct stream.");
-    } else {
-      Serial.print("[ERROR] Games stream parse: ");
-      Serial.println(error.c_str());
-    }
-  } else {
-    Serial.print("[WARN] Games call failed — HTTP " + String(httpCode));
-  }
-  http.end();
-
-  Serial.println("=== Finished Steam API Data Fetch ===\n");
-
-  // Return true if at least the summary or badges were fetched
-  return (summarySuccess || badgeSuccess);
+  display.setTextSize(1);
+  drawSmallStat(44, config.pageSmall1[currentPage]);
+  drawSmallStat(54, config.pageSmall2[currentPage]);
+  display.display();
 }
 
 /* ================================================================
- * SECTION 12:  ACHIEVEMENT BATCH FETCHER
+ * SETTINGS STORAGE
  * ================================================================
- *  Achievements are fetched one small batch at a time (5 games per
- *  call) with a 1-second delay between batches. This prevents
- *  request timeouts and heap exhaustion on large libraries.
- *
- *  Called from loop() after each full profile fetch completes and
- *  the AppID list is populated.
+ * One value per line: Steam ID, API key, then for each of the three pages
+ * its big, first small and second small stat, then the rotation time.
+ * Since 0.2.0 also: SDA pin, SCL pin, settings password.
  */
 
-/**
- * @brief Fetches achievement data for ACHV_BATCH_SIZE games.
- *
- * Reads the next N AppIDs from ownedAppIds[], calls the Steam
- * achievement API for each, and accumulates totals into
- * totalAchieved / totalPossible. Updates statValues[9] with
- * the running "unlocked / total" count.
- *
- * Safe to call repeatedly — returns immediately when all games
- * have been processed.
- */
-void fetchAchievementBatch() {
-  // Exit early if no games collected or all games already processed
-  if (ownedAppIdCount == 0 || achvFetchIndex >= ownedAppIdCount) {
-    if (achvFetchIndex >= ownedAppIdCount && ownedAppIdCount > 0) {
-      Serial.println("[ACHV] Achievement scan complete.");
+String readConfigLine(File &file) {
+  if (!file.available()) return "";
+  String line = file.readStringUntil('\n');
+  line.trim();
+  return line;
+}
+
+// Invalid or missing values keep their defaults.
+void loadConfig() {
+  if (!LittleFS.begin(true)) {  // true = format if it cannot be mounted
+    Serial.println("[FS] Failed to mount LittleFS");
+    return;
+  }
+  if (!LittleFS.exists(CONFIG_PATH)) {
+    Serial.println("[FS] No saved settings, using defaults");
+    return;
+  }
+  File file = LittleFS.open(CONFIG_PATH, "r");
+  if (!file) return;
+
+  config.steamId = readConfigLine(file);
+  config.apiKey  = readConfigLine(file);
+  for (int i = 0; i < 3; i++) {
+    parseNumber(readConfigLine(file), 0, NUM_STATS - 1, config.pageBig[i]);
+    parseNumber(readConfigLine(file), 0, NUM_STATS - 1, config.pageSmall1[i]);
+    parseNumber(readConfigLine(file), 0, NUM_STATS - 1, config.pageSmall2[i]);
+  }
+  parseNumber(readConfigLine(file), MIN_ROTATION_S, MAX_ROTATION_S, config.rotationSeconds);
+
+  int sda, scl;
+  if (parseNumber(readConfigLine(file), 0, 99, sda) &&
+      parseNumber(readConfigLine(file), 0, 99, scl) &&
+      isI2cPin(sda) && isI2cPin(scl) && sda != scl) {
+    config.sdaPin = sda;
+    config.sclPin = scl;
+  }
+  config.password = readConfigLine(file);
+  file.close();
+  Serial.println("[FS] Settings loaded");
+}
+
+// Writes a temporary file first, so a power cut cannot lose the old settings.
+bool saveConfig(const Config &c) {
+  File file = LittleFS.open(CONFIG_TMP_PATH, "w");
+  if (!file) return false;
+
+  String text = c.steamId + "\n" + c.apiKey + "\n";
+  for (int i = 0; i < 3; i++) {
+    text += String(c.pageBig[i]) + "\n" + String(c.pageSmall1[i]) + "\n" +
+            String(c.pageSmall2[i]) + "\n";
+  }
+  text += String(c.rotationSeconds) + "\n" + String(c.sdaPin) + "\n" +
+          String(c.sclPin) + "\n" + c.password + "\n";
+
+  bool written = file.print(text) == text.length();
+  file.close();
+  return written && LittleFS.rename(CONFIG_TMP_PATH, CONFIG_PATH);
+}
+
+/* ================================================================
+ * STEAM API
+ * ================================================================ */
+
+// Skips ahead to just after `"key":`. False if the body ends first.
+bool skipToKey(BodyReader &body, const char *key) {
+  String pattern = "\"" + String(key) + "\"";
+  size_t matched = 0;
+  int c;
+  while ((c = body.read()) >= 0) {
+    if (c == pattern[matched]) {
+      if (++matched < pattern.length()) continue;
+      c = body.readNonSpace();
+      if (c == ':') return true;
+      if (c < 0) return false;
     }
+    matched = (c == '"') ? 1 : 0;
+  }
+  return false;
+}
+
+// Calls handle(object) for each object of the array that follows, holding only
+// one in memory at a time. False if the array is malformed or cut short.
+template <typename Handler>
+bool forEachObject(BodyReader &body, Handler handle) {
+  if (body.readNonSpace() != '[') return false;
+  int c = body.readNonSpace();
+  if (c == ']') return true;
+  body.unread(c);
+
+  JsonDocument item;
+  while (true) {
+    if (deserializeJson(item, body)) return false;
+    handle(item);
+    c = body.readNonSpace();
+    if (c == ']') return true;
+    if (c != ',') return false;
+  }
+}
+
+// GET https://api.steampowered.com/<path>&key=... On 200, parse(body) runs.
+// Returns the HTTP status, a negative HTTPClient error, or HTTP_BAD_BODY.
+template <typename Parser>
+int steamGet(const String &path, Parser parse) {
+  String url = "https://api.steampowered.com/" + path + "&key=" + config.apiKey;
+
+  int code = 0;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool reused = steamClient.connected();
+    http.begin(steamClient, url);
+    code = http.GET();
+    if (code > 0 || !reused) break;
+    // Steam may have closed the idle connection: try once on a new one
+    http.end();
+    steamClient.stop();
+  }
+
+  bool reusable = false;
+  if (code == 200) {
+    String encoding = http.header("Transfer-Encoding");
+    BodyReader body(steamClient, http.getSize(), encoding.equalsIgnoreCase("chunked"));
+    if (!parse(body)) code = HTTP_BAD_BODY;
+    else reusable = body.drain();
+  }
+  http.end();
+  if (!reusable) steamClient.stop();
+  return code;
+}
+
+bool logResult(const char *what, int code) {
+  if (code == 200) return true;
+  if (code == 401 || code == 403)
+    Serial.printf("[STEAM] %s refused (HTTP %d) - check the API key\n", what, code);
+  else
+    Serial.printf("[STEAM] %s failed (%d)\n", what, code);
+  return false;
+}
+
+// Name, online status and account age
+bool fetchSummary() {
+  return logResult("Summary", steamGet(
+    "ISteamUser/GetPlayerSummaries/v2/?steamids=" + config.steamId,
+    [](BodyReader &body) {
+      JsonDocument doc;
+      if (deserializeJson(doc, body)) return false;
+      JsonVariant players = doc["response"]["players"];
+      if (!players.is<JsonArray>()) return false;
+      JsonObject player = players[0];
+      if (player.isNull()) {
+        setStat(STAT_USER, "Unknown ID");
+        return true;
+      }
+      setStat(STAT_USER, player["personaname"] | "?");
+
+      if (player["timecreated"].isNull()) {
+        setStat(STAT_AGE, "Private");
+      } else {
+        int64_t age = (int64_t)time(nullptr) - player["timecreated"].as<int64_t>();
+        const int64_t DAY = 86400, YEAR = 31556952;  // Average year, leap days included
+        if (time(nullptr) < 1000000 || age < 0) setStat(STAT_AGE, "NTP Err");
+        else setStat(STAT_AGE, String((long)(age / YEAR)) + "y " +
+                               String((long)(age % YEAR / DAY)) + "d");
+      }
+
+      if (player["gameextrainfo"].is<const char *>()) {
+        setStat(STAT_STATUS, player["gameextrainfo"].as<const char *>());
+      } else {
+        switch (player["personastate"] | 0) {
+          case 0:  setStat(STAT_STATUS, "Offline"); break;
+          case 2:  setStat(STAT_STATUS, "Busy");    break;
+          case 3:  setStat(STAT_STATUS, "Away");    break;
+          case 4:  setStat(STAT_STATUS, "Snooze");  break;
+          default: setStat(STAT_STATUS, "Online");  break;
+        }
+      }
+      return true;
+    }));
+}
+
+// Level, XP and badge count
+bool fetchBadges() {
+  return logResult("Badges", steamGet(
+    "IPlayerService/GetBadges/v1/?steamid=" + config.steamId,
+    [](BodyReader &body) {
+      JsonDocument filter;
+      filter["response"]["player_level"] = true;
+      filter["response"]["player_xp"] = true;
+      filter["response"]["badges"][0]["badgeid"] = true;
+      JsonDocument doc;
+      if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+      JsonObject response = doc["response"];
+      if (response.isNull()) return false;
+      if (response["player_level"].isNull()) {
+        setStat(STAT_LEVEL, "Private");
+        setStat(STAT_XP, "Private");
+        setStat(STAT_BADGES, "Private");
+      } else {
+        setStat(STAT_LEVEL, String(response["player_level"].as<long>()));
+        setStat(STAT_XP, String(response["player_xp"].as<long>()));
+        setStat(STAT_BADGES, String((unsigned long)response["badges"].size()));
+      }
+      return true;
+    }));
+}
+
+bool fetchBans() {
+  return logResult("Bans", steamGet(
+    "ISteamUser/GetPlayerBans/v1/?steamids=" + config.steamId,
+    [](BodyReader &body) {
+      JsonDocument doc;
+      if (deserializeJson(doc, body)) return false;
+      if (!doc["players"].is<JsonArray>()) return false;
+      JsonObject player = doc["players"][0];
+      if (player.isNull()) return true;  // Unknown ID, reported by the summary
+      bool banned = player["VACBanned"].as<bool>() || player["CommunityBanned"].as<bool>();
+      setStat(STAT_BANS, banned ? "Flagged" : "Clean");
+      return true;
+    }));
+}
+
+void showScanResult() {
+  String text = String((unsigned long)scanUnlocked) + "/" + String((unsigned long)scanTotal);
+  if (scanTotal == 0 && scanSawPrivate) text = "Private";
+  else if (scanSkippedGames) text = "~" + text;
+  setStat(STAT_ACHIEVEMENTS, text);
+  scanEverDone = true;
+  scanActive = false;
+  std::vector<uint32_t>().swap(scanAppIds);  // Free the memory
+  Serial.println("[ACHV] Scan complete: " + text);
+}
+
+void startScan(std::vector<uint32_t> &appIds) {
+  scanAppIds.swap(appIds);
+  scanPosition = 0;
+  scanUnlocked = scanTotal = 0;
+  scanTries = scanFailures = 0;
+  scanSkippedGames = scanSawPrivate = false;
+  scanActive = true;
+  lastScanStart = millis();
+  achvWait = 0;
+  Serial.printf("[ACHV] Scanning %u games\n", (unsigned)scanAppIds.size());
+  if (scanAppIds.empty()) showScanResult();
+}
+
+// Game count and playtime. Also starts an achievement scan when one is due.
+bool fetchGames() {
+  bool scanDue = !scanActive && (!scanEverDone || millis() - lastScanStart >= SCAN_INTERVAL_MS);
+  std::vector<uint32_t> appIds;
+  uint32_t games = 0, minutes = 0;
+  bool isPrivate = false;
+
+  int code = steamGet(
+    "IPlayerService/GetOwnedGames/v1/?include_played_free_games=1&steamid=" + config.steamId,
+    [&](BodyReader &body) {
+      // Private libraries give an empty response, empty ones only a count
+      if (!skipToKey(body, "game_count")) {
+        isPrivate = true;
+        return body.drain();
+      }
+      if (!skipToKey(body, "games")) return body.drain();
+      return forEachObject(body, [&](JsonDocument &game) {
+        games++;
+        minutes += game["playtime_forever"].as<uint32_t>();
+        if (scanDue) appIds.push_back(game["appid"].as<uint32_t>());
+      });
+    });
+  if (!logResult("Games", code)) return false;
+
+  if (isPrivate) {
+    setStat(STAT_GAMES, "Private");
+    setStat(STAT_PLAYTIME, "Private");
+    if (!scanActive) setStat(STAT_ACHIEVEMENTS, "Private");
+    return true;
+  }
+  setStat(STAT_GAMES, String((unsigned long)games));
+  setStat(STAT_PLAYTIME, String((unsigned long)(minutes / 1440)) + "d " +
+                         String((unsigned long)(minutes % 1440 / 60)) + "h");
+  if (scanDue) startScan(appIds);
+  return true;
+}
+
+// Fetches the achievements of one game.
+void scanNextGame() {
+  uint32_t unlocked = 0, total = 0;
+  int code = steamGet(
+    "ISteamUserStats/GetPlayerAchievements/v1/?steamid=" + config.steamId +
+      "&appid=" + String((unsigned long)scanAppIds[scanPosition]),
+    [&](BodyReader &body) {
+      if (!skipToKey(body, "achievements")) return body.drain();  // Game has none
+      return forEachObject(body, [&](JsonDocument &achievement) {
+        total++;
+        if (achievement["achieved"].as<int>() != 0) unlocked++;
+      });
+    });
+  lastAchvRequest = millis();
+
+  // 400, 403 and 404 are final answers: no achievements, or not public
+  bool connectionProblem = (code <= 0 && code != HTTP_BAD_BODY) || code == 401 || code == 429;
+  bool gameProblem = code == HTTP_BAD_BODY || code >= 500;
+  if (connectionProblem || (gameProblem && ++scanTries < ACHV_MAX_TRIES)) {
+    achvWait = retryDelay(++scanFailures);
+    logResult("Achievements", code);
     return;
   }
 
-  HTTPClient http;
-  DynamicJsonDocument doc(4096);
-
-  int gamesInThisBatch = 0;
-
-  // Process up to ACHV_BATCH_SIZE games in this cycle
-  while (gamesInThisBatch < ACHV_BATCH_SIZE && achvFetchIndex < ownedAppIdCount) {
-    uint32_t currentAppId = ownedAppIds[achvFetchIndex++];
-
-    String urlAchv =
-      "http://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/"
-      "?key=" + String(api_token)
-      + "&steamid=" + String(steam_id)
-      + "&appid=" + String(currentAppId);
-
-    http.begin(urlAchv);
-    int httpCode = http.GET();
-
-    if (httpCode == 200) {
-      String payload = http.getString();
-      DeserializationError error = deserializeJson(doc, payload);
-
-      if (!error && doc["playerstats"]["achievements"].is<JsonArray>()) {
-        JsonArray achvs = doc["playerstats"]["achievements"];
-        totalPossible += achvs.size();  // Count all available achievements
-
-        for (JsonObject achv : achvs) {
-          if (achv["achieved"].as<bool>()) {
-            totalAchieved++;  // Count only unlocked ones
-          }
-        }
-      }
-    }
-    // 403 / 404 responses are normal (game has no achievements or is hidden)
-    // Silently skipped without logging
-
-    http.end();
-    doc.clear();
-    gamesInThisBatch++;
+  if (code == 200) {
+    scanUnlocked += unlocked;
+    scanTotal += total;
+  } else if (gameProblem) {
+    scanSkippedGames = true;
+    Serial.printf("[ACHV] Skipped app %lu (%d)\n",
+                  (unsigned long)scanAppIds[scanPosition], code);
+  } else if (code == 403) {
+    scanSawPrivate = true;
   }
+  scanTries = scanFailures = 0;
+  achvWait = ACHV_PAUSE_MS;
 
-  // Update the displayed achievement stat with running totals
-  statValues[9] = String(totalAchieved) + "/" + String(totalPossible);
-  needDisplayUpdate = true;  // Trigger OLED refresh with new value
+  if (++scanPosition >= scanAppIds.size()) {
+    showScanResult();
+  } else if (!scanEverDone) {
+    setStat(STAT_ACHIEVEMENTS, String((int)(scanPosition * 100 / scanAppIds.size())) + "%");
+  }
+}
+
+Job jobs[] = {
+  {"summary", fetchSummary, STATUS_INTERVAL_MS,  0, 0, 0},
+  {"badges",  fetchBadges,  PROFILE_INTERVAL_MS, 0, 0, 0},
+  {"bans",    fetchBans,    PROFILE_INTERVAL_MS, 0, 0, 0},
+  {"games",   fetchGames,   PROFILE_INTERVAL_MS, 0, 0, 0},
+};
+
+// Makes at most one request per call, so the settings page stays responsive.
+void pollSteam() {
+  for (Job &job : jobs) {
+    if (millis() - job.last < job.wait) continue;
+    bool ok = job.run();
+    job.failures = ok ? 0 : job.failures + 1;
+    job.wait = ok ? job.interval : retryDelay(job.failures);
+    job.last = millis();
+    return;
+  }
+  if (scanActive && millis() - lastAchvRequest >= achvWait) scanNextGame();
+}
+
+// Forgets all fetched data, at startup and when the account changes.
+void resetStats() {
+  for (String &value : statValues) value = "-";
+  statValues[STAT_USER] = "Loading...";
+  scanActive = scanEverDone = false;
+  for (Job &job : jobs) job.wait = job.failures = 0;
+  needDisplayUpdate = true;
 }
 
 /* ================================================================
- * SECTION 13:  ESP32 SETUP & MAIN LOOP
- * ================================================================
- *  Standard Arduino entry points. setup() initializes hardware,
- *  establishes WiFi, syncs time via NTP, and starts the web
- *  server. loop() handles display rotation, API polling, and
- *  incremental achievement fetching.
- */
+ * SETTINGS PAGE
+ * ================================================================ */
 
-/**
- * @brief Arduino setup() — runs once on startup / reboot.
- *
- * Initialization sequence:
- *   1. Start Serial (115200 baud for debug output)
- *   2. Initialize I2C OLED display
- *   3. Load persisted config from LittleFS
- *   4. Connect to WiFi via WiFiManager (captive portal fallback)
- *   5. Synchronize time via NTP (needed for account-age calc)
- *   6. Register and start the HTTP server
- */
-void setup() {
-  // --- Step 1: Serial for debugging ---
-  Serial.begin(115200);
+const char PAGE_HEAD[] = R"rawliteral(<!DOCTYPE html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'><title>Steam Monitor</title><style>
+body{font-family:sans-serif;background:#1b2838;color:#c7d5e0;padding:20px;}
+.card{background:#171a21;padding:20px;border-radius:5px;max-width:450px;margin:auto;box-shadow:0 4px 8px rgba(0,0,0,0.3);}
+h2,h3{color:#66c0f4;margin-top:0;}
+input:not([type=checkbox]):not([type=submit]),select{width:100%;padding:8px;box-sizing:border-box;background:#2a475e;color:#fff;border:1px solid #1b2838;border-radius:3px;margin-bottom:5px;}
+.btn{background:#5c7e10;color:#fff;border:0;padding:10px 15px;cursor:pointer;border-radius:3px;width:100%;font-weight:bold;margin-top:15px;}
+.btn:hover{background:#7a9c1e;}
+.btn-warn{background:#a32a2a;}
+.btn-warn:hover{background:#c43b3b;}
+hr{border:0;border-top:1px solid #2a475e;margin:20px 0;}
+.row{margin-bottom:12px;}
+.pg-box{background:#202530;padding:12px;border-radius:4px;margin-bottom:15px;border-left:4px solid #66c0f4;}
+a,small{font-size:0.8em;color:#66c0f4;}
+</style></head><body><div class='card'>)rawliteral";
 
-  // --- Step 2: Initialize OLED display ---
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println("[ERROR] OLED initialization failed!");
-    for (;;);  // Halt — cannot proceed without display
-  }
+const char PAGE_FOOT[] = "</div></body></html>";
 
-  // --- Step 3: Load persisted configuration ---
-  loadConfigFile();
-
-  // --- Step 4: WiFi connection via WiFiManager ---
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 24);
-  display.println("  Connecting WiFi...");
-  display.display();
-
-  WiFiManager wm;
-  wm.setConfigPortalTimeout(180);       // 3-minute timeout for captive portal
-  wm.setAPCallback(configModeCallback); // Update OLED when portal starts
-
-  if (!wm.autoConnect("SteamSetup")) {
-    Serial.println("[ERROR] Failed to connect or timeout. Restarting...");
-    ESP.restart();
-  }
-  Serial.print("[SYSTEM] WiFi connected. IP: ");
-  Serial.println(WiFi.localIP());
-
-  // --- Step 5: NTP time synchronization ---
-  Serial.println("[SYSTEM] Synchronizing time with NTP...");
-  display.setCursor(0, 36);
-  display.println("  Syncing Time...");
-  display.display();
-
-  // Configure timezone (UTC) and NTP servers
-  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
-
-  // Wait up to 15 seconds for time sync (time() must return > 1e6)
-  unsigned long ntpStart = millis();
-  while (time(nullptr) <= 1000000 && millis() - ntpStart < 15000) {
-    Serial.print(".");
-    delay(500);
-  }
-
-  if (time(nullptr) > 1000000) {
-    Serial.println("\n[SYSTEM] Time synchronized successfully.");
-  } else {
-    Serial.println("\n[WARN] NTP sync timed out. Check router DNS/firewall.");
-  }
-
-  // --- Step 6: Web server route registration ---
-  server.on("/",        handleRoot);       // GET  — Configuration form
-  server.on("/save",    HTTP_POST, handleSave);      // POST — Save settings
-  server.on("/reset_wifi", HTTP_POST, handleWifiReset); // POST — Reset WiFi
-
-  server.begin();
-  Serial.println("[SYSTEM] Web server started on port 80.");
-
-  lastPageSwitch = millis();  // Initialize page rotation timer
-  Serial.println("[SYSTEM] Setup complete.\n");
+void sendMessage(int code, const String &title, const String &detail, bool goBack) {
+  String html = PAGE_HEAD;
+  html += "<h2>" + title + "</h2><p>" + detail + "</p><a href='/'>Back to settings</a>";
+  if (goBack) html += "<script>setTimeout(function(){location.href='/';},1500);</script>";
+  html += PAGE_FOOT;
+  server.send(code, "text/html", html);
 }
 
-/**
- * @brief Arduino loop() — runs continuously after setup().
- *
- * Each iteration:
- *   1. Handle incoming web server requests
- *   2. Check WiFi status changes → trigger display update
- *   3. Rotate pages at the configured interval
- *   4. Fetch Steam profile data every 15 minutes
- *   5. Fetch achievement batches (1 per second)
- *   6. Redraw the display if needed
- *   7. Short delay to prevent loop from spinning too fast
- */
+// Sends a login prompt and returns false if a password is set and missing.
+bool requireLogin() {
+  if (config.password.length() == 0) return true;
+  if (server.authenticate(ADMIN_USER, config.password.c_str())) return true;
+  server.requestAuthentication();
+  return false;
+}
+
+// Browsers say which site a form was sent from. Rejects other websites
+// trying to change settings through the visitor's browser.
+bool requireSameSite() {
+  String source = server.header("Origin");
+  if (source.length() == 0) source = server.header("Referer");
+  if (source.length() == 0) return true;  // Not sent by a browser form
+
+  int start = source.indexOf("://");
+  if (start >= 0) {
+    source = source.substring(start + 3);
+    int slash = source.indexOf('/');
+    if (slash >= 0) source = source.substring(0, slash);
+    if (source.equalsIgnoreCase(server.hostHeader())) return true;
+  }
+  sendMessage(403, "Request blocked", "It came from another website.", false);
+  return false;
+}
+
+String statSelect(const String &name, int selected) {
+  String html = "<select name='" + name + "'>";
+  for (int i = 0; i < NUM_STATS; i++) {
+    html += "<option value='" + String(i) + "'" + (i == selected ? " selected>" : ">") +
+            statLabels[i] + "</option>";
+  }
+  return html + "</select>";
+}
+
+String pinSelect(const String &name, int selected) {
+  String html = "<select name='" + name + "'>";
+  for (int pin : I2C_PINS) {
+    html += "<option value='" + String(pin) + "'" + (pin == selected ? " selected>" : ">") +
+            "GPIO" + String(pin) + "</option>";
+  }
+  return html + "</select>";
+}
+
+void handleRoot() {
+  if (!requireLogin()) return;
+
+  String html;
+  html.reserve(9000);
+  html = PAGE_HEAD;
+  html += "<h2>Steam Monitor Setup</h2><form action='/save' method='POST' autocomplete='off'>";
+
+  html += "<div class='row'><label><b>Steam ID64:</b><br>"
+          "<input type='text' name='steam_id' maxlength='20' placeholder='e.g., 7656119...' value='";
+  html += htmlEscape(config.steamId);
+  html += "'></label><a href='https://steamid.io/' target='_blank' rel='noreferrer'>Find your SteamID64 number &rarr;</a></div>";
+
+  html += "<div class='row'><label><b>Steam Web API Key:</b><br>"
+          "<input type='password' name='api_token' maxlength='63' autocomplete='new-password' placeholder='";
+  html += config.apiKey.length() ? "Saved - leave blank to keep it" : "Enter your Steam API key";
+  html += "'></label><a href='https://steamcommunity.com/dev/apikey' target='_blank' rel='noreferrer'>Get Steam API Key &rarr;</a></div><hr>";
+
+  html += "<div class='row'><label><b>Page Rotation Speed (Seconds):</b><br><input type='number' name='rot_speed' min='" +
+          String(MIN_ROTATION_S) + "' max='" + String(MAX_ROTATION_S) + "' value='" +
+          String(config.rotationSeconds) + "'></label></div><hr>";
+
+  for (int i = 0; i < 3; i++) {
+    String prefix = "p" + String(i);
+    html += "<div class='pg-box'><h3>Page " + String(i + 1) + " Layout</h3>";
+    html += "<div class='row'><label>Main Highlight Stat (Big Size):<br>" +
+            statSelect(prefix + "_big", config.pageBig[i]) + "</label></div>";
+    html += "<div class='row'><label>Sub Stat Slot 1 (Small):<br>" +
+            statSelect(prefix + "_s1", config.pageSmall1[i]) + "</label></div>";
+    html += "<div class='row'><label>Sub Stat Slot 2 (Small):<br>" +
+            statSelect(prefix + "_s2", config.pageSmall2[i]) + "</label></div></div>";
+  }
+
+  html += "<div class='pg-box'><h3>Display Pins</h3><div class='row'><label>SDA:<br>" +
+          pinSelect("sda", config.sdaPin) + "</label></div><div class='row'><label>SCL:<br>" +
+          pinSelect("scl", config.sclPin) + "</label></div>"
+          "<small>Changing pins restarts the device. If the screen stays blank, "
+          "come back to this page and change them again.</small></div>";
+
+  html += "<div class='pg-box'><h3>Page Password</h3><div class='row'>"
+          "<input type='password' name='password' maxlength='32' autocomplete='new-password' placeholder='";
+  html += config.password.length() ? "Set - leave blank to keep it" : "Optional";
+  html += "'></div>";
+  if (config.password.length())
+    html += "<div class='row'><label><input type='checkbox' name='no_password' value='1'> Remove password</label></div>";
+  html += "<small>Log in with the user name <b>admin</b>. If you forget the password, "
+          "the device has to be erased and set up again.</small></div>";
+
+  html += "<input type='submit' value='Save All Settings' class='btn'></form><hr>"
+          "<form action='/reset_wifi' method='POST' onsubmit=\"return confirm('Reset Wi-Fi?');\">"
+          "<input type='submit' value='Reset Wi-Fi Settings' class='btn btn-warn'></form>"
+          "<p><small>Firmware " FW_VERSION "</small></p>";
+  html += PAGE_FOOT;
+  server.send(200, "text/html", html);
+}
+
+// Reads a number from the form. A missing field keeps the current value.
+bool readNumberArg(const String &name, int low, int high, int &out) {
+  if (!server.hasArg(name)) return true;
+  return parseNumber(server.arg(name), low, high, out);
+}
+
+// Applies the submitted form to `c`. Returns an error message, or "" if valid.
+String readSettingsForm(Config &c) {
+  if (server.hasArg("steam_id")) {
+    c.steamId = server.arg("steam_id");
+    c.steamId.trim();
+    if (c.steamId.length() > 20 || !isAlphanumeric(c.steamId))
+      return "The Steam ID64 may only contain digits.";
+    for (size_t i = 0; i < c.steamId.length(); i++) {
+      if (!isdigit((unsigned char)c.steamId[i])) return "The Steam ID64 may only contain digits.";
+    }
+  }
+
+  String key = server.arg("api_token");
+  key.trim();
+  if (key.length() > 63 || !isAlphanumeric(key))
+    return "The API key may only contain letters and digits.";
+  if (key.length()) c.apiKey = key;
+
+  if (!readNumberArg("rot_speed", MIN_ROTATION_S, MAX_ROTATION_S, c.rotationSeconds))
+    return "The rotation speed must be " + String(MIN_ROTATION_S) + " to " +
+           String(MAX_ROTATION_S) + " seconds.";
+
+  for (int i = 0; i < 3; i++) {
+    String prefix = "p" + String(i);
+    if (!readNumberArg(prefix + "_big", 0, NUM_STATS - 1, c.pageBig[i]) ||
+        !readNumberArg(prefix + "_s1", 0, NUM_STATS - 1, c.pageSmall1[i]) ||
+        !readNumberArg(prefix + "_s2", 0, NUM_STATS - 1, c.pageSmall2[i]))
+      return "Unknown stat in the page layout.";
+  }
+
+  if (!readNumberArg("sda", 0, 99, c.sdaPin) || !readNumberArg("scl", 0, 99, c.sclPin) ||
+      !isI2cPin(c.sdaPin) || !isI2cPin(c.sclPin))
+    return "That display pin cannot be used.";
+  if (c.sdaPin == c.sclPin) return "SDA and SCL must be different pins.";
+
+  String password = server.arg("password");
+  password.trim();
+  if (password.length() > 32) return "The password can be at most 32 characters.";
+  for (size_t i = 0; i < password.length(); i++) {
+    if (password[i] < 0x20 || password[i] > 0x7E)
+      return "The password may only contain plain letters, digits and symbols.";
+  }
+  if (server.hasArg("no_password")) c.password = "";
+  else if (password.length()) c.password = password;
+  return "";
+}
+
+void handleSave() {
+  if (!requireLogin() || !requireSameSite()) return;
+
+  Config updated = config;
+  String error = readSettingsForm(updated);
+  if (error.length()) {
+    sendMessage(400, "Settings not saved", error, false);
+    return;
+  }
+  if (!saveConfig(updated)) {
+    Serial.println("[FS] Failed to save settings");
+    sendMessage(500, "Settings not saved", "Writing to the device's storage failed.", false);
+    return;
+  }
+
+  bool accountChanged = updated.steamId != config.steamId || updated.apiKey != config.apiKey;
+  bool pinsChanged = updated.sdaPin != config.sdaPin || updated.sclPin != config.sclPin;
+  config = updated;
+  needDisplayUpdate = true;
+  if (accountChanged) resetStats();
+
+  if (pinsChanged) {
+    sendMessage(200, "Settings saved", "Restarting to use the new display pins. "
+                "This takes about 20 seconds.", false);
+    delay(1000);  // Let the response go out first
+    ESP.restart();
+  }
+  sendMessage(200, "Settings saved", "", true);
+}
+
+void handleWifiReset() {
+  if (!requireLogin() || !requireSameSite()) return;
+  sendMessage(200, "Resetting Wi-Fi...", "Connect to the SteamSetup hotspot to set it up again.", false);
+  delay(1000);  // Let the response go out first
+  WiFiManager manager;
+  manager.resetSettings();
+  ESP.restart();
+}
+
+/* ================================================================
+ * SETUP AND MAIN LOOP
+ * ================================================================ */
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n[SYSTEM] Steam Profile Monitor " FW_VERSION);
+
+  loadConfig();
+  resetStats();
+
+  Wire.begin(config.sdaPin, config.sclPin);
+  // The last argument keeps the library from restarting I2C on default pins
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS, true, false)) {
+    Serial.println("[ERROR] Not enough memory for the display");
+    while (true) delay(1000);
+  }
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
+  display.clearDisplay();
+  display.setCursor(0, 24);
+  display.print("  Connecting WiFi...");
+  display.display();
+
+  {
+    WiFiManager manager;
+    manager.setConfigPortalTimeout(180);  // Seconds, then restart and try again
+    manager.setAPCallback(configModeCallback);
+    if (!manager.autoConnect("SteamSetup")) {
+      Serial.println("[WIFI] Not connected, restarting");
+      ESP.restart();
+    }
+  }
+  Serial.println("[WIFI] Connected: http://" + WiFi.localIP().toString());
+
+  // The account age needs the current time
+  display.clearDisplay();
+  display.setCursor(0, 24);
+  display.print("  Syncing Time...");
+  display.display();
+  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
+  uint32_t start = millis();
+  while (time(nullptr) <= 1000000 && millis() - start < 15000) delay(250);
+  if (time(nullptr) <= 1000000) Serial.println("[WARN] No time from NTP yet");
+
+  steamClient.useBuiltinCACertBundle();
+  steamClient.setHandshakeTimeout(10);  // Seconds
+  http.setReuse(true);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  static const char *responseHeaders[] = {"Transfer-Encoding"};
+  http.collectHeaders(responseHeaders, 1);
+
+  static const char *requestHeaders[] = {"Origin", "Referer"};
+  server.collectHeaders(requestHeaders, 2);
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/reset_wifi", HTTP_POST, handleWifiReset);
+  server.begin();
+
+  lastPageSwitch = millis();
+}
+
 void loop() {
-  // --- Handle web server requests (non-blocking) ---
+  static bool wasConnected = false;
+  static uint32_t lastTick = 0;
+
   server.handleClient();
 
-  // --- Track WiFi connection state changes ---
-  int currentWifiStatus = WiFi.status();
-  bool isConnected = (currentWifiStatus == WL_CONNECTED);
-  bool hasValidCredentials = (steam_id[0] != '\0' && api_token[0] != '\0');
-
-  if (currentWifiStatus != lastWifiStatus) {
-    lastWifiStatus    = currentWifiStatus;
-    needDisplayUpdate = true;  // Refresh display to show/hide spinner
-  }
-
-  // --- Page rotation logic ---
-  if (hasValidCredentials) {
-    unsigned long now = millis();
-    unsigned long targetIntervalMs = (unsigned long)rotationInterval * 1000;
-
-    if (now - lastPageSwitch >= targetIntervalMs) {
-      currentPage = (currentPage + 1) % 3;  // Cycle: 0 → 1 → 2 → 0...
-      lastPageSwitch = now;
-      needDisplayUpdate = true;
-    }
-  }
-
-  // --- Steam API polling (only when connected + configured) ---
-  if (isConnected && hasValidCredentials) {
-    unsigned long now = millis();
-
-    // Full profile refresh every 15 minutes
-    if (now - lastFetch >= FETCH_INTERVAL_MS || lastFetch == 0) {
-      if (fetchAndParseProfile(steam_id, api_token)) {
-        lastFetch = now;  // Reset timer on success
-      } else {
-        // On failure, retry sooner (in 12 minutes instead of 15)
-        lastFetch = now - (FETCH_INTERVAL_MS - 30000);
-      }
-      needDisplayUpdate = true;
-    }
-
-    // Incremental achievement batch (1 batch per second)
-    if (now - lastAchvFetch >= ACHV_FETCH_INTERVAL_MS) {
-      lastAchvFetch = now;
-      fetchAchievementBatch();
-    }
-  }
-
-  // --- Spinner animation refresh (every 10 seconds) ---
-  static unsigned long lastSpinnerTick = 0;
-  if (millis() - lastSpinnerTick >= 10000) {
-    lastSpinnerTick   = millis();
+  bool isConnected = WiFi.status() == WL_CONNECTED;
+  bool isConfigured = config.steamId.length() && config.apiKey.length();
+  if (isConnected != wasConnected) {
+    wasConnected = isConnected;
     needDisplayUpdate = true;
   }
 
-  // --- Redraw display if state has changed ---
-  if (needDisplayUpdate) {
-    needDisplayUpdate = false;
-
-    if (!hasValidCredentials && isConnected) {
-      // No Steam credentials yet — show setup prompt
-      drawSetupPrompt();
-    } else {
-      // Normal operation — show the current page
-      drawDisplay(isConnected);
-    }
+  if (isConfigured && millis() - lastPageSwitch >= config.rotationSeconds * 1000UL) {
+    currentPage = (currentPage + 1) % 3;
+    lastPageSwitch = millis();
+    needDisplayUpdate = true;
   }
 
-  // Small delay to prevent the loop from consuming 100% CPU
-  delay(100);
+  // Animates the spinner, or the blinking dot while offline
+  if (millis() - lastTick >= (isConnected ? 10000UL : 500UL)) {
+    lastTick = millis();
+    needDisplayUpdate = true;
+  }
+
+  // Draw before polling: a request can take a few seconds
+  if (needDisplayUpdate) {
+    needDisplayUpdate = false;
+    if (isConnected && !isConfigured) drawSetupPrompt();
+    else drawStats(isConnected);
+  }
+
+  if (isConnected && isConfigured) pollSteam();
+  delay(20);
 }
-
-
