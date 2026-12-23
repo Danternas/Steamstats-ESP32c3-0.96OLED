@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  # Changing the partition scheme makes updates lose the saved settings
+  FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+        with:
+          version: 1.6.1
+
+      - name: Install the ESP32 core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install \
+            "Adafruit BusIO@1.17.4" \
+            "Adafruit GFX Library@2.0.1" \
+            "Adafruit SSD1306@2.5.18" \
+            "ArduinoJson@7.4.3" \
+            "WiFiManager@2.0.17"
+
+      - name: Compile
+        run: arduino-cli compile --fqbn "$FQBN" --output-dir out steamstats
+
+      - name: Collect the firmware files
+        run: |
+          mkdir firmware
+          cp out/steamstats.ino.merged.bin firmware/steamstats-esp32c3-full.bin
+          cp out/steamstats.ino.bin firmware/steamstats-esp32c3-update.bin
+          cd firmware && sha256sum *.bin > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: firmware
+          if-no-files-found: error
