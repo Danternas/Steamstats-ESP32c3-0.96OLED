@@ -10,7 +10,7 @@ with one large and two small stats that you choose in your browser.
 **Available stats:** user name, level, XP, badges, games owned, total playtime,
 account age, online status or current game, bans, and achievements unlocked.
 
-This is a vibecoded hobby project.
+This is a vibecoded hobby project. AI development changed from Qwen3.8 to Claude.
 
 ## What you need
 
