@@ -7,6 +7,8 @@
 A small desk display for your Steam profile. It rotates through three pages, each
 with one large and two small stats that you choose in your browser.
 
+Made to work with the 3D-printed case found on Maker's World (https://makerworld.com/sv/models/1896099-steam-stats-trophy-display) and I got annoyed by the lack of software support by the author. So instead of complaining I made it better myself, and made it open source.
+
 **Available stats:** user name, level, XP, badges, games owned, total playtime,
 account age, online status or current game, bans, and achievements unlocked.
 
